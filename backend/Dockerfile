@@ -1,5 +1,5 @@
 # API image. No torch, transformers or scikit-learn: training and scoring run in the worker (Dockerfile.worker).
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /srv
