@@ -1,38 +1,32 @@
-import json
-from dataclasses import dataclass
 from datetime import date
-from functools import lru_cache
-from pathlib import Path
 
-import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from sqlalchemy import select
-from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.ml.features import CLASSES, MIN_HISTORY, compute_features
+from app.core.db import upsert
+from app.ml.calibration import apply_platt
+from app.ml.features import CLASSES, MIN_HISTORY, SENTIMENT_FEATURES, compute_features, sentiment_features
+from app.ml.registry import active_model
 from app.models import Price, Signal
+from app.services.explain import contributions
+from app.services.sentiment import daily_frame
 
-ARTIFACT_DIR = Path(__file__).resolve().parents[1] / "ml" / "artifacts"
-ACTION = {"down": "sell", "flat": "hold", "up": "buy"}
+ACTION_CLASS = {"sell": "down", "hold": "flat", "buy": "up"}
 # Longest lookback plus warm-up for the recursive indicators (EMA/Wilder RSI): their memory decays below ~1e-9
 # after ~300 rows, so serving features match those computed over the full history used in training
 LOOKBACK_ROWS = MIN_HISTORY + 300
 
 
-@dataclass(frozen=True)
-class LoadedModel:
-    booster: lgb.Booster
-    meta: dict
-
-
-@lru_cache(maxsize=4)
-def load_model(horizon: int) -> LoadedModel:
-    meta = json.loads((ARTIFACT_DIR / f"meta_h{horizon}.json").read_text())
-    booster = lgb.Booster(model_file=str(ARTIFACT_DIR / f"model_h{horizon}.txt"))
-    return LoadedModel(booster, meta)
+def to_action(probabilities: dict[str, float]) -> str:
+    """Buy or Sell when that side clears its threshold (the wider margin wins), otherwise Hold."""
+    buy = probabilities["up"] - settings.buy_threshold
+    sell = probabilities["down"] - settings.sell_threshold
+    if max(buy, sell) < 0:
+        return "hold"
+    return "buy" if buy >= sell else "sell"
 
 
 def recent_price_frame(db: Session, ticker: str) -> pd.DataFrame:
@@ -46,70 +40,135 @@ def recent_price_frame(db: Session, ticker: str) -> pd.DataFrame:
     return df.sort_values("date").reset_index(drop=True)
 
 
-def compute_signal(db: Session, ticker: str, horizon: int | None = None) -> dict | None:
-    """Score the latest cached bar. Returns None when there isn't enough history for the features."""
-    horizon = horizon or settings.signal_horizon
+def compute_signal(db: Session, ticker: str) -> dict | None:
+    """Score and explain the latest cached bar. None when there isn't enough history for the features."""
     prices = recent_price_frame(db, ticker)
     if len(prices) < MIN_HISTORY + 1:
         return None
-    model = load_model(horizon)
+    model = active_model(db)
+    columns = model.meta["features"]
     feats = compute_features(prices)
-    last = feats.iloc[[-1]]
+    if set(SENTIMENT_FEATURES) & set(columns):
+        feats = feats.join(sentiment_features(feats.index, daily_frame(db, ticker)))
+    last = feats.iloc[[-1]][columns]
     if last["rsi_14"].isna().any():
         return None
-    proba = model.booster.predict(last[model.meta["features"]])[0]
-    k = int(np.argmax(proba))
-    cls = CLASSES[k]
+    proba = apply_platt(np.asarray(model.booster.predict(last)), model.meta.get("calibration"))[0]
+    # pred_contrib is LightGBM's built-in TreeSHAP: the same values as shap.TreeExplainer (checked in the
+    # tests) without shipping the shap package. One block per class: a value per feature, then the base value.
+    contrib = np.asarray(model.booster.predict(last, pred_contrib=True)).reshape(len(CLASSES), -1)
+    values = {c: (None if pd.isna(v) else float(v)) for c, v in last.iloc[0].items()}
     return {
         "ticker": ticker,
         "date": prices["date"].iloc[-1],
-        "horizon_days": horizon,
-        "prediction": cls,
-        "action": ACTION[cls],
-        "probability": float(proba[k]),
-        "probabilities": {c: float(p) for c, p in zip(CLASSES, proba)},
+        "prediction": CLASSES[int(np.argmax(proba))],
+        "probabilities": {c: float(p) for c, p in zip(CLASSES, proba, strict=False)},
         "model_version": model.meta["version"],
+        "features": values,
+        "shap": {
+            "base": {c: float(contrib[i, -1]) for i, c in enumerate(CLASSES)},
+            "features": [
+                {
+                    "feature": f,
+                    "value": values[f],
+                    "shap": {c: float(contrib[i, j]) for i, c in enumerate(CLASSES)},
+                }
+                for j, f in enumerate(columns)
+            ],
+        },
     }
 
 
 def store_signal(db: Session, sig: dict) -> None:
-    """Upsert one signal row; SHAP values (Phase 4) are filled in separately, so keep any existing ones."""
-    insert = (postgresql if db.bind.dialect.name == "postgresql" else sqlite).insert
-    values = {
-        "ticker": sig["ticker"],
-        "date": sig["date"],
-        "prediction": sig["prediction"],
-        "probability": sig["probability"],
-        "probabilities": sig["probabilities"],
-        "model_version": sig["model_version"],
-    }
-    stmt = insert(Signal).values(values)
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["ticker", "date"],
-        set_={k: getattr(stmt.excluded, k) for k in values if k not in ("ticker", "date")},
+    upsert(
+        db,
+        Signal,
+        [
+            {
+                "ticker": sig["ticker"],
+                "date": sig["date"],
+                "model_version": sig["model_version"],
+                "prediction": sig["prediction"],
+                "probability": sig["probabilities"][sig["prediction"]],
+                "probabilities": sig["probabilities"],
+                "features": sig["features"],
+                "shap_json": sig["shap"],
+            }
+        ],
+        ["ticker", "date", "model_version"],
     )
-    db.execute(stmt)
     db.commit()
 
 
+def _public(sig: dict) -> dict:
+    """Shape shared by the signal and explain endpoints. The action is derived from thresholds at read time, so
+    a config change applies at once; the explanation covers the class behind that action."""
+    action = to_action(sig["probabilities"])
+    explained = ACTION_CLASS[action]
+    return {
+        "ticker": sig["ticker"],
+        "date": sig["date"],
+        "horizon_days": settings.signal_horizon,
+        "prediction": sig["prediction"],
+        "action": action,
+        "probability": sig["probabilities"][explained],
+        "probabilities": sig["probabilities"],
+        "model_version": sig["model_version"],
+        "explained_class": explained,
+        "shap": sig["shap"],
+    }
+
+
+def _from_row(row: Signal) -> dict:
+    return _public(
+        {
+            "ticker": row.ticker,
+            "date": row.date,
+            "prediction": row.prediction,
+            "probabilities": row.probabilities,
+            "model_version": row.model_version,
+            "shap": row.shap_json,
+        }
+    )
+
+
 def latest_signal(db: Session, ticker: str) -> dict | None:
-    """Prefer the row the daily job stored; fall back to scoring on the fly if none matches the newest bar."""
+    """Prefer the row the worker stored; score on the fly if the newest bar hasn't been scored by this model."""
     last_bar: date | None = db.scalar(
         select(Price.date).where(Price.ticker == ticker).order_by(Price.date.desc()).limit(1)
     )
     if last_bar is None:
         return None
-    row = db.scalar(select(Signal).where(Signal.ticker == ticker, Signal.date == last_bar))
-    model_version = load_model(settings.signal_horizon).meta["version"]
-    if row is not None and row.probabilities and row.model_version == model_version:
-        return {
-            "ticker": ticker,
-            "date": row.date,
-            "horizon_days": settings.signal_horizon,
-            "prediction": row.prediction,
-            "action": ACTION[row.prediction],
-            "probability": row.probability,
-            "probabilities": row.probabilities,
-            "model_version": row.model_version,
-        }
-    return compute_signal(db, ticker)
+    version = active_model(db).meta["version"]
+    row = db.scalar(
+        select(Signal).where(
+            Signal.ticker == ticker, Signal.date == last_bar, Signal.model_version == version
+        )
+    )
+    if row is not None and row.probabilities and row.shap_json:
+        return _from_row(row)
+    sig = compute_signal(db, ticker)
+    return _public(sig) if sig else None
+
+
+def stored_signals(db: Session, tickers: list[str]) -> dict[str, dict]:
+    """Newest stored signal per ticker for tables and badges; tickers never scored are absent."""
+    if not tickers:
+        return {}
+    version = active_model(db).meta["version"]
+    rows = db.scalars(
+        select(Signal)
+        .where(Signal.ticker.in_(tickers), Signal.model_version == version, Signal.shap_json.is_not(None))
+        .order_by(Signal.ticker, Signal.date.desc())
+        .distinct(Signal.ticker)
+        if db.get_bind().dialect.name == "postgresql"
+        else select(Signal)
+        .where(Signal.ticker.in_(tickers), Signal.model_version == version, Signal.shap_json.is_not(None))
+        .order_by(Signal.date)  # later dates overwrite earlier ones below
+    )
+    out = {}
+    for row in rows:
+        sig = _from_row(row)
+        sig["drivers"] = contributions(sig.pop("shap"), sig["explained_class"], top=2)
+        out[row.ticker] = sig
+    return out

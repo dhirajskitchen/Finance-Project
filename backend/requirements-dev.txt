@@ -1,5 +1,11 @@
--r requirements-ml.txt
-pytest==8.3.4
+# Tests and linting. FinBERT itself isn't needed: tests use a fake scorer. Install requirements-worker.txt to
+# score real headlines locally.
+-r requirements.txt
+APScheduler==3.11.4
+scikit-learn==1.6.0
+shap==0.46.0
+pytest==9.2.0
 respx==0.22.0
 ruff==0.8.4
-yfinance==1.8.0
+mypy==2.5.0
+pip-audit==2.10.1

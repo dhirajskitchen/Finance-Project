@@ -67,7 +67,8 @@ def test_finnhub_client_sends_token_and_params():
         return_value=httpx.Response(200, json={"c": 1.0})
     )
     assert FinnhubClient(api_key="k").quote("AAPL") == {"c": 1.0}
-    assert route.calls[0].request.url.params["token"] == "k"
+    assert route.calls[0].request.headers["X-Finnhub-Token"] == "k"
+    assert "token" not in route.calls[0].request.url.params  # keys in URLs leak into logs
     assert route.calls[0].request.url.params["symbol"] == "AAPL"
 
 
@@ -79,3 +80,32 @@ def test_finnhub_client_raises_on_http_error():
     except httpx.HTTPStatusError:
         return
     raise AssertionError("expected HTTPStatusError")
+
+
+def test_empty_refresh_fails_when_cache_is_stale_but_not_when_current(db):
+    import pytest
+
+    empty = FakeProvider(pd.DataFrame(columns=market_data.COLUMNS))
+    with pytest.raises(RuntimeError):  # nothing cached and provider returned nothing
+        refresh_ticker(db, empty, "AAPL")
+
+    upsert_prices(db, "AAPL", _bars(date.today() - timedelta(days=30), 1))
+    with pytest.raises(RuntimeError):  # cache is a month old
+        refresh_ticker(db, empty, "AAPL")
+
+    upsert_prices(db, "MSFT", _bars(date.today() - timedelta(days=2), 1))
+    assert refresh_ticker(db, empty, "MSFT") == 0  # weekend-style gap is fine
+
+
+def test_refresh_prices_job_reports_failures(db):
+    from app.jobs import refresh_prices
+
+    class Boom:
+        def daily_ohlcv(self, ticker, start, end=None):
+            if ticker == "AAPL":
+                raise ConnectionError("blocked")
+            return _bars(date.today() - timedelta(days=3), 3)
+
+    failed = refresh_prices(db, ["AAPL", "MSFT"], provider=Boom(), pause=0)
+    assert failed == ["AAPL"]
+    assert market_data.latest_price_date(db, "MSFT") is not None  # one failure doesn't stop the rest

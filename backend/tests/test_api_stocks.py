@@ -2,6 +2,7 @@ from datetime import date, timedelta
 
 import pandas as pd
 
+from app.core.universe import UNIVERSE
 from app.services import market_data
 from app.services.market_data import upsert_prices
 
@@ -16,30 +17,30 @@ def _seed(db, ticker="AAPL", days=400):
 
 
 def test_health(client):
-    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/api/v1/health").json() == {"status": "ok"}
 
 
-def test_list_tickers(client):
-    data = client.get("/stocks").json()
-    assert len(data) == 30
+def test_list_tickers(api):
+    data = api.get("/api/v1/instruments").json()
+    assert len(data) == len(UNIVERSE)
     assert {"symbol", "name", "sector"} <= data[0].keys()
 
 
-def test_prices_range_filters_and_orders(client, db):
+def test_prices_range_filters_and_orders(api, db):
     _seed(db)
-    r = client.get("/stocks/aapl/prices?range=1m")
+    r = api.get("/api/v1/stocks/aapl/prices?range=1m")
     body = r.json()
     assert r.status_code == 200 and body["ticker"] == "AAPL"
     dates = [p["date"] for p in body["prices"]]
     assert dates == sorted(dates) and 28 <= len(dates) <= 32
-    assert len(client.get("/stocks/AAPL/prices?range=max").json()["prices"]) == 400
+    assert len(api.get("/api/v1/stocks/AAPL/prices?range=max").json()["prices"]) == 400
 
 
-def test_prices_empty_cache_returns_empty_series(client):
-    body = client.get("/stocks/MSFT/prices").json()
+def test_prices_empty_cache_returns_empty_series(api):
+    body = api.get("/api/v1/stocks/MSFT/prices").json()
     assert body["prices"] == [] and body["last_updated"] is None
 
 
-def test_unsupported_ticker_404_and_bad_range_422(client):
-    assert client.get("/stocks/ZZZZ/prices").status_code == 404
-    assert client.get("/stocks/AAPL/prices?range=10y").status_code == 422
+def test_unsupported_ticker_404_and_bad_range_422(api):
+    assert api.get("/api/v1/stocks/ZZZZ/prices").status_code == 404
+    assert api.get("/api/v1/stocks/AAPL/prices?range=10y").status_code == 422

@@ -4,18 +4,25 @@
 
 ---
 
-## Status (updated 2026-11-20)
+## Status (updated 2027-01-01)
 
-| Phase | State | Notes |
-|---|---|---|
-| 0. Feasibility decisions | Done | Decisions Log at the bottom |
-| 1. Foundation & data | Done | Finnhub spike: candles 403, `/quote` has no volume, news ~9 months back; prices via yfinance in jobs. 30-ticker universe backfilled (~8y). Docker Compose verified on Postgres |
-| 2. Auth & portfolios | Done (code + 37 tests) | Google OAuth, rotating refresh tokens, IDOR tests. Live Google login was checked up to the redirect to Google; the full browser round trip is the one thing not confirmed by me |
-| 3. Features, model, signals | Done | LightGBM (not XGBoost: much smaller wheel). 5-day signal shipped; edge over baselines is small, see `docs/model_report.md`. 54 backend tests |
-| 4. SHAP & risk | Next | `signals.shap_json` column is ready; `signal_service.store_signal` preserves existing SHAP data |
-| 5-9 | Not started | |
+Phases 1 to 6 are built, and so is everything in phases 7 and 8 that doesn't need a hosting account. The boxes below are the original plan and are no longer ticked one by one.
 
-Deviations from the original plan so far: LightGBM over XGBoost; pooled 5-day model shipped (1-day trained but not served); ETS baseline instead of Prophet/LSTM; training notebook replaced by `python -m app.ml.train`; scheduled jobs are CLI entrypoints (`python -m app.jobs ...`) not yet scheduled (Phase 7).
+| Still open | What it needs |
+|---|---|
+| Public deployment and a few days of scheduled jobs | Hosting accounts; files and steps are ready in `deploy/` and the README |
+| Sign-in checked with real Google and GitHub accounts | Redirect addresses registered with both providers, and a GitHub OAuth app |
+| Demo video | |
+
+Where the product now differs from the decisions below:
+
+| Decision | Now |
+|---|---|
+| D2: sentiment kept out of the model | Tested at every retraining and used only if it helps; see `docs/model_report.md` |
+| D4: 30 US tickers, fixed list | 60 tickers (50 US, 10 NSE) for training. People can add any US, NSE or BSE stock |
+| D6: GitHub Actions instead of a scheduler | One worker process with APScheduler. `python -m app.jobs` still runs single jobs |
+| D8: shared parent domain for cookies | `/api` is forwarded by the web host, so cookies are first-party |
+| Decision 3: Google only | Google, GitHub and a demo account |
 
 ---
 

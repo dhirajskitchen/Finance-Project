@@ -1,7 +1,32 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-q --show-capture=no"
+filterwarnings = ["ignore::DeprecationWarning", "ignore::UserWarning:lightgbm"]
 
 [tool.ruff]
 line-length = 110
 target-version = "py311"
 extend-exclude = ["migrations"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = [
+    "B008",   # FastAPI's Depends() defaults
+    "S101",   # asserts
+    "S311",
+    "B023",   # lambdas here are called immediately, inside the same iteration
+    "UP038",
+    "S105",   # false positives on OAuth URLs and token_type
+    "S106",
+    "E501",   # the formatter handles code; long strings are fine
+    "UP017",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["app"]
+ignore_missing_imports = true
+check_untyped_defs = false

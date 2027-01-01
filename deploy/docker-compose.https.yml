@@ -1,0 +1,26 @@
+# Adds automatic HTTPS for a public server. From the repository root, with DOMAIN=app.example.com,
+# PUBLIC_URL=https://app.example.com and a strong POSTGRES_PASSWORD in .env:
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.https.yml up -d --build
+services:
+  caddy:
+    image: caddy:2-alpine
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on: [web]
+    restart: unless-stopped
+  web:
+    ports: !reset []
+  api:
+    environment:
+      ENV: production
+      COOKIE_SECURE: "true"
+  worker:
+    environment:
+      ENV: production
+
+volumes:
+  caddy:

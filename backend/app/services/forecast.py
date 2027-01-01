@@ -16,6 +16,7 @@ from app.services.market_data import get_prices
 FIT_ROWS = 500
 EVAL_DAYS = 60
 MIN_ROWS = EVAL_DAYS + 60
+BANDS = {80: 1.2816, 95: 1.96}  # coverage -> z
 
 
 def _ets(series: pd.Series, **fixed):
@@ -77,11 +78,26 @@ def build_forecast(db: Session, ticker: str, horizon: int = 5) -> dict | None:
     ets_values = np.asarray(res.forecast(horizon))
     future = pd.bdate_range(close.index[-1] + pd.Timedelta(days=1), periods=horizon)
     last = float(close.iloc[-1])
+    # One-step residual spread in percent terms, grown with the square root of time as for a random walk
+    one_step = pd.Series(np.asarray(res.fittedvalues), index=close.index)
+    sigma = float((close / one_step - 1).iloc[-252:].std())
     return {
         "ticker": ticker,
         "last_close": last,
         "last_date": close.index[-1].date(),
-        "forecast": [{"date": d.date(), "ets": float(e), "naive": last} for d, e in zip(future, ets_values)],
+        "forecast": [
+            {
+                "date": d.date(),
+                "ets": float(e),
+                "naive": last,
+                **{
+                    f"{side}{level}": float(e * np.exp(sign * z * sigma * np.sqrt(h)))
+                    for level, z in BANDS.items()
+                    for side, sign in (("lower", -1), ("upper", 1))
+                },
+            }
+            for h, (d, e) in enumerate(zip(future, ets_values, strict=False), 1)
+        ],
         "evaluation": one_step_errors(close),
-        "note": "Statistical baseline, not a prediction you should trade on. Compare it with the naive forecast.",
+        "note": "Statistical projection, not a prediction to trade on. Compare it with the naive forecast.",
     }

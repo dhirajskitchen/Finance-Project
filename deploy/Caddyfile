@@ -1,0 +1,11 @@
+# Caddy gets and renews the certificate. It sends /api straight to the API, so the API sees the visitor's
+# address; Caddy discards any X-Forwarded-For the visitor sends. Security headers come from web and api.
+{$DOMAIN} {
+	encode gzip
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+	handle {
+		reverse_proxy web:8080
+	}
+}

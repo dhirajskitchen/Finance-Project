@@ -1,5 +1,7 @@
 import hashlib
 import secrets
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -8,6 +10,27 @@ from app.core.config import settings
 
 ALGORITHM = "HS256"
 ISSUER = "portfolio-dashboard"
+AUDIENCE = "portfolio-dashboard-api"
+
+PORTFOLIO_READ = "portfolio:read"
+PORTFOLIO_WRITE = "portfolio:write"
+SIGNALS_READ = "signals:read"
+SUMMARY_GENERATE = "summary:generate"
+ADMIN = "admin:*"
+
+_USER_SCOPES = [PORTFOLIO_READ, PORTFOLIO_WRITE, SIGNALS_READ, SUMMARY_GENERATE]
+ROLE_SCOPES: dict[str, list[str]] = {
+    "user": _USER_SCOPES,
+    "demo": [PORTFOLIO_READ, SIGNALS_READ, SUMMARY_GENERATE],
+    "admin": [*_USER_SCOPES, ADMIN],
+}
+
+
+@dataclass(frozen=True)
+class AccessClaims:
+    user_id: int
+    role: str
+    scopes: frozenset[str]
 
 
 def utcnow() -> datetime:
@@ -25,31 +48,38 @@ def _secret() -> str:
     return settings.jwt_secret
 
 
-def create_access_token(user_id: int) -> str:
+def create_access_token(user_id: int, role: str = "user") -> str:
     now = utcnow()
     payload = {
         "sub": str(user_id),
         "iss": ISSUER,
+        "aud": AUDIENCE,
         "type": "access",
+        "role": role,
+        "scopes": ROLE_SCOPES.get(role, []),
+        "jti": uuid.uuid4().hex,
         "iat": now,
         "exp": now + timedelta(minutes=settings.access_token_minutes),
     }
     return jwt.encode(payload, _secret(), algorithm=ALGORITHM)
 
 
-def decode_access_token(token: str) -> int | None:
-    """Returns the user id, or None for any invalid/expired/wrong-type token."""
+def decode_access_token(token: str) -> AccessClaims | None:
+    """Returns the claims, or None for any invalid/expired/wrong-type token."""
     try:
         payload = jwt.decode(
             token,
             _secret(),
             algorithms=[ALGORITHM],
             issuer=ISSUER,
-            options={"require": ["exp", "sub", "iss"]},
+            audience=AUDIENCE,
+            options={"require": ["exp", "sub", "iss", "aud"]},
         )
         if payload.get("type") != "access":
             return None
-        return int(payload["sub"])
+        return AccessClaims(
+            int(payload["sub"]), str(payload.get("role", "user")), frozenset(payload.get("scopes", []))
+        )
     except (jwt.PyJWTError, ValueError):
         return None
 

@@ -14,7 +14,9 @@ def classification_metrics(y: np.ndarray, pred: np.ndarray, proba: np.ndarray | 
         "macro_f1": float(f1_score(y, pred, average="macro", labels=LABELS, zero_division=0)),
         "precision": {
             c: float(v)
-            for c, v in zip(CLASSES, precision_score(y, pred, labels=LABELS, average=None, zero_division=0))
+            for c, v in zip(
+                CLASSES, precision_score(y, pred, labels=LABELS, average=None, zero_division=0), strict=False
+            )
         },
         "confusion_matrix": confusion_matrix(
             y, pred, labels=LABELS
@@ -74,4 +76,24 @@ def _perf(daily: pd.Series) -> dict:
         "annual_vol": float(vol),
         "sharpe": float(daily.mean() * 252 / vol) if vol > 0 else 0.0,
         "max_drawdown": float((equity / equity.cummax() - 1).min()),
+    }
+
+
+def directional_edge(df: pd.DataFrame, proba: np.ndarray, horizon: int) -> dict:
+    """Which way will the stock move? The model's lean (P(up) vs P(down)) against always saying "up".
+
+    Forward returns overlap across days and move together across tickers, so rows are far from independent. The
+    t-statistic is therefore computed on blocks of `horizon` consecutive days, not on rows.
+    """
+    up = (df["fwd_ret"] > 0).to_numpy()
+    model_hit = (proba[:, 2] > proba[:, 0]) == up
+    diff = pd.Series(model_hit.astype(float) - up.astype(float)).groupby(df["date"].to_numpy()).mean()
+    blocks = diff.groupby(np.arange(len(diff)) // max(horizon, 1)).mean()
+    se = blocks.std() / np.sqrt(len(blocks))
+    t = float(blocks.mean() / se) if se > 0 else 0.0
+    return {
+        "directional_accuracy": float(model_hit.mean()),
+        "always_up_accuracy": float(up.mean()),
+        "t_stat": t,
+        "reliable": t > 2,
     }

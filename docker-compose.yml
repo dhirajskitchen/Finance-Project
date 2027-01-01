@@ -1,29 +1,72 @@
-﻿services:
+﻿# The whole app on http://localhost:8080: docker compose up --build
+# Secrets come from .env (see .env.example). For a public server, add deploy/docker-compose.https.yml.
+
+x-backend: &backend
+  env_file: .env
+  environment:
+    DATABASE_URL: postgresql://app:${POSTGRES_PASSWORD:-app}@db:5432/portfolio
+    REDIS_URL: redis://redis:6379/0
+    FRONTEND_ORIGIN: ${PUBLIC_URL:-http://localhost:8080}
+    API_BASE_URL: ${PUBLIC_URL:-http://localhost:8080}
+    # Only the proxy can reach the API, and it overwrites X-Forwarded-For
+    FORWARDED_ALLOW_IPS: "*"
+  restart: unless-stopped
+
+services:
+  web:
+    build: ./frontend
+    ports: ["${WEB_PORT:-8080}:8080"]
+    depends_on:
+      api: { condition: service_healthy }
+    restart: unless-stopped
+
+  api:
+    <<: *backend
+    build: ./backend
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  # Exactly one: a second worker would run every job twice
+  worker:
+    <<: *backend
+    build: { context: ./backend, dockerfile: Dockerfile.worker }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    volumes: ["models:/models"]
+
+  migrate:
+    <<: *backend
+    build: ./backend
+    command: alembic upgrade head
+    restart: "no"
+    depends_on:
+      db: { condition: service_healthy }
+
   db:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: app
-      POSTGRES_PASSWORD: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
       POSTGRES_DB: portfolio
-    ports:
-      - "5433:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
+    ports: ["127.0.0.1:5433:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U app -d portfolio"]
       interval: 5s
       retries: 10
+    restart: unless-stopped
 
-  backend:
-    build: ./backend
-    env_file: .env
-    environment:
-      DATABASE_URL: postgresql://app:app@db:5432/portfolio
-    ports:
-      - "8000:8000"
-    depends_on:
-      db:
-        condition: service_healthy
+  redis:
+    image: redis:8-alpine
+    command: redis-server --save "" --maxmemory 128mb --maxmemory-policy volatile-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
 
 volumes:
   pgdata:
+  models:

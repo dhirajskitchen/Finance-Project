@@ -1,64 +1,41 @@
-from datetime import date, timedelta
-from typing import Protocol
+import logging
+from datetime import date, datetime, timedelta, timezone
 
-import httpx
 import pandas as pd
 from sqlalchemy import select
-from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.db import upsert
 from app.models import Price
+from app.services.providers.base import COLUMNS, MarketDataProvider, session_close  # noqa: F401
+from app.services.providers.finnhub import FinnhubClient  # noqa: F401
+from app.services.providers.yfinance_ import YFinanceProvider  # noqa: F401
 
-COLUMNS = ["date", "open", "high", "low", "close", "volume"]
-
-
-class MarketDataProvider(Protocol):
-    def daily_ohlcv(self, ticker: str, start: date, end: date | None = None) -> pd.DataFrame:
-        """Return a DataFrame with COLUMNS; prices are split/dividend adjusted."""
-        ...
+log = logging.getLogger(__name__)
 
 
-class YFinanceProvider:
-    """Used by offline/scheduled jobs only. Yahoo blocks many cloud IPs, so the API never calls this per request."""
-
-    def daily_ohlcv(self, ticker: str, start: date, end: date | None = None) -> pd.DataFrame:
-        import yfinance as yf
-
-        df = yf.download(
-            ticker,
-            start=start.isoformat(),
-            end=(end + timedelta(days=1)).isoformat() if end else None,
-            progress=False,
-            auto_adjust=True,
-            multi_level_index=False,
-        )
-        if df is None or df.empty:
-            return pd.DataFrame(columns=COLUMNS)
-        df = df.reset_index().rename(columns=str.lower)
-        df["date"] = pd.to_datetime(df["date"]).dt.date
-        return df[COLUMNS].dropna(subset=["close"])
+def clean_bars(ticker: str, df: pd.DataFrame, now: datetime | None = None) -> pd.DataFrame:
+    """Drop today's bar while the session is still open (it would change after signals were computed from it)
+    and bars no real market produces."""
+    if df.empty:
+        return df
+    tz, close = session_close(ticker)
+    local = (now or datetime.now(timezone.utc)).astimezone(tz)
+    if local.time() < close:
+        df = df[df["date"] < local.date()]
+    ok = (df[["open", "high", "low", "close"]] > 0).all(axis=1) & (df["high"] >= df["low"] * 0.999)
+    if (~ok).any():
+        log.warning("%s: dropped %d invalid bars", ticker, int((~ok).sum()))
+    return df[ok]
 
 
-class FinnhubClient:
-    """Finnhub free tier: quote + news only (candles are paywalled)."""
-
-    BASE = "https://finnhub.io/api/v1"
-
-    def __init__(self, api_key: str | None = None, client: httpx.Client | None = None):
-        self.api_key = api_key or settings.finnhub_api_key
-        self.client = client or httpx.Client(timeout=20)
-
-    def _get(self, path: str, **params):
-        r = self.client.get(f"{self.BASE}{path}", params={**params, "token": self.api_key})
-        r.raise_for_status()
-        return r.json()
-
-    def quote(self, ticker: str) -> dict:
-        return self._get("/quote", symbol=ticker)
-
-    def company_news(self, ticker: str, start: date, end: date) -> list[dict]:
-        return self._get("/company-news", symbol=ticker, **{"from": start.isoformat(), "to": end.isoformat()})
+def _readjusted(db: Session, ticker: str, df: pd.DataFrame, last: date) -> bool:
+    """A dividend or split rescales all adjusted history. It shows up as overlapping bars that no longer match
+    the cached ones; the newest cached bar is skipped because volume and close can still be revised."""
+    cached = {p.date: p.close for p in get_prices(db, ticker, df["date"].min()) if p.date < last}
+    drift = [abs(c / cached[d] - 1) for d, c in zip(df["date"], df["close"], strict=False) if d in cached]
+    return bool(drift) and min(drift) > 0.0005
 
 
 def upsert_prices(db: Session, ticker: str, df: pd.DataFrame) -> int:
@@ -77,13 +54,7 @@ def upsert_prices(db: Session, ticker: str, df: pd.DataFrame) -> int:
         }
         for r in df.itertuples()
     ]
-    insert = (postgresql if db.bind.dialect.name == "postgresql" else sqlite).insert
-    stmt = insert(Price).values(rows)
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["ticker", "date"],
-        set_={c: getattr(stmt.excluded, c) for c in ("open", "high", "low", "close", "volume")},
-    )
-    db.execute(stmt)
+    upsert(db, Price, rows, ["ticker", "date"])
     db.commit()
     return len(rows)
 
@@ -102,5 +73,14 @@ def get_prices(db: Session, ticker: str, start: date | None = None) -> list[Pric
 def refresh_ticker(db: Session, provider: MarketDataProvider, ticker: str, backfill_years: int = 8) -> int:
     """Fetch only what's missing (full backfill if nothing cached); called from jobs, not the request path."""
     last = latest_price_date(db, ticker)
-    start = last - timedelta(days=5) if last else date.today() - timedelta(days=365 * backfill_years)
-    return upsert_prices(db, ticker, provider.daily_ohlcv(ticker, start))
+    full = date.today() - timedelta(days=365 * backfill_years)
+    df = clean_bars(ticker, provider.daily_ohlcv(ticker, last - timedelta(days=5) if last else full))
+    if last and not df.empty and _readjusted(db, ticker, df, last):
+        log.info("%s: adjusted prices changed, reloading history", ticker)
+        df = clean_bars(ticker, provider.daily_ohlcv(ticker, full))
+    n = upsert_prices(db, ticker, df)
+    # Providers like yfinance return an empty frame on throttling, so "no rows" is only fine when the cache is
+    # already current (weekends/holidays); otherwise treat it as a failed refresh instead of a silent success
+    if n == 0 and (last is None or (date.today() - last).days > settings.stale_after_days):
+        raise RuntimeError(f"{ticker}: provider returned no data and cache is stale (last bar {last})")
+    return n

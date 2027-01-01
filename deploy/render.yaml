@@ -1,0 +1,62 @@
+# Render blueprint: API, worker, Postgres and Redis. The frontend goes to Vercel (frontend/vercel.json).
+# Create it with New > Blueprint and "deploy/render.yaml" as the blueprint path. Values marked sync: false
+# are asked for once. The worker and the pre-deploy migration need paid plans.
+services:
+  - type: web
+    name: portfolio-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: starter
+    healthCheckPath: /ready
+    preDeployCommand: alembic upgrade head
+    envVars:
+      - fromGroup: portfolio-settings
+      - { key: DATABASE_URL, fromDatabase: { name: portfolio-db, property: connectionString } }
+      - { key: REDIS_URL, fromService: { type: keyvalue, name: portfolio-redis, property: connectionString } }
+      - { key: JWT_SECRET, generateValue: true }
+      - { key: COOKIE_SECURE, value: "true" }
+      - { key: FORWARDED_ALLOW_IPS, value: "*" }
+      - { key: GOOGLE_CLIENT_ID, sync: false }
+      - { key: GOOGLE_CLIENT_SECRET, sync: false }
+      - { key: GITHUB_CLIENT_ID, sync: false }
+      - { key: GITHUB_CLIENT_SECRET, sync: false }
+      - { key: GEMINI_API_KEY, sync: false }
+      - { key: FINNHUB_API_KEY, sync: false }
+      - { key: ADMIN_EMAILS, sync: false }
+      # Both are the public address of the frontend, e.g. https://your-app.vercel.app
+      - { key: FRONTEND_ORIGIN, sync: false }
+      - { key: API_BASE_URL, sync: false }
+
+  - type: worker
+    name: portfolio-worker
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile.worker
+    dockerContext: ./backend
+    plan: standard # FinBERT needs the 2 GB
+    numInstances: 1 # more would run every job twice
+    disk: { name: models, mountPath: /models, sizeGB: 2 }
+    envVars:
+      - fromGroup: portfolio-settings
+      - { key: DATABASE_URL, fromDatabase: { name: portfolio-db, property: connectionString } }
+      - { key: REDIS_URL, fromService: { type: keyvalue, name: portfolio-redis, property: connectionString } }
+      - { key: FINNHUB_API_KEY, sync: false }
+      - { key: TWELVEDATA_API_KEY, sync: false }
+
+  - type: keyvalue
+    name: portfolio-redis
+    plan: starter
+    ipAllowList: []
+    maxmemoryPolicy: volatile-lru
+
+databases:
+  - name: portfolio-db
+    plan: basic-256mb # paid plans include daily backups
+    postgresMajorVersion: "16"
+    ipAllowList: []
+
+envVarGroups:
+  - name: portfolio-settings
+    envVars:
+      - { key: ENV, value: production }
+      - { key: LOG_LEVEL, value: INFO }

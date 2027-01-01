@@ -1,0 +1,17 @@
+# Checks the deployed site after each release. Set the repository variable PUBLIC_URL to switch it on.
+name: Smoke test
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+permissions: { contents: read }
+jobs:
+  ready:
+    if: vars.PUBLIC_URL != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for the release, then check the site and the API behind it
+        env: { URL: "${{ vars.PUBLIC_URL }}" }
+        run: |
+          sleep 300
+          curl -fsS --retry 20 --retry-delay 15 --retry-all-errors "$URL/api/v1/ready"
+          curl -fsS "$URL/login" | grep -q root

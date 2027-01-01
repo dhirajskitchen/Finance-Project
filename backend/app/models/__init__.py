@@ -1,10 +1,18 @@
 from app.models.tables import (  # noqa: F401
+    AuditLog,
     Headline,
     Holding,
+    Identity,
+    JobRun,
+    ModelVersion,
     Portfolio,
     Price,
     RefreshToken,
+    RiskSnapshot,
+    SentimentDaily,
     Signal,
+    Summary,
     Ticker,
     User,
+    WatchlistItem,
 )

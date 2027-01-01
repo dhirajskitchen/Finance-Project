@@ -1,0 +1,19 @@
+# Worker image: scheduled jobs, model training and FinBERT. Run exactly one container. Needs about 2 GB of RAM.
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HF_HOME=/models
+WORKDIR /srv
+
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt requirements-worker.txt ./
+# The CPU build of torch is several GB smaller than the default one; the second install keeps it
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "$(grep '^torch==' requirements-worker.txt)" \
+ && pip install --no-cache-dir -r requirements-worker.txt
+
+# /models holds the FinBERT download; mount a volume there to keep it between releases
+RUN useradd -m app && mkdir /models && chown app /models
+COPY . .
+USER app
+
+CMD ["python", "-m", "app.worker.main"]
