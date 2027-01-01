@@ -1,7 +1,7 @@
 # API runtime
 fastapi==0.170.9
 starlette==1.11.2
-uvicorn[standard]==0.34.0
+uvicorn[standard]==0.58.0
 sqlalchemy==2.0.36
 alembic==1.14.0
 psycopg[binary]==3.2.3
